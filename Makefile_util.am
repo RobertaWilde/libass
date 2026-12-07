@@ -5,6 +5,12 @@ test_test_SOURCES = test/test.c
 test_test_LDADD = libass/libass.la
 test_test_LDFLAGS = $(AM_LDFLAGS) $(LIBPNG_LIBS) -static
 
+check_PROGRAMS += test/frame_mapping_test
+TESTS += test/frame_mapping_test$(EXEEXT)
+test_frame_mapping_test_SOURCES = test/frame_mapping_test.c
+test_frame_mapping_test_LDADD = libass/libass.la
+test_frame_mapping_test_LDFLAGS = $(AM_LDFLAGS) -static
+
 if ENABLE_PROFILE
 noinst_PROGRAMS += profile/profile
 endif

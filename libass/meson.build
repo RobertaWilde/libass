@@ -65,6 +65,7 @@ libass_src = files(
     'ass_shaper.c',
     'ass_string.c',
     'ass_strtod.c',
+    'ass_timeline.c',
     'ass_utils.c',
 )
 

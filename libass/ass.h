@@ -617,6 +617,109 @@ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
 ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                             long long now, int *detect_change);
 
+/**
+ * \brief Configure a variable-frame-rate timeline for frame alignment.
+ *
+ * The timestamps are video frame presentation timestamps in milliseconds and
+ * are copied by libass. They are treated as frame indices in their given
+ * order. Non-monotonic timestamps are clamped to the preceding timestamp and
+ * counted in ASS_FrameMappingStats.NonMonotonicTimestamps.
+ *
+ * After this call, libass maps event starts to the first frame at or after the
+ * event start timestamp. ass_render_frame uses that mapping before rendering
+ * events, so a VFR video does not accumulate a constant-frame-rate error.
+ *
+ * \param track track
+ * \param timestamps frame presentation timestamps in milliseconds
+ * \param count number of timestamps; must be positive
+ * \return 0 on success, -1 on invalid input or allocation failure
+ */
+int ass_track_set_frame_timeline(ASS_Track *track,
+                                 const long long *timestamps, int count);
+
+/**
+ * \brief Configure a constant frame rate timeline for frame alignment.
+ *
+ * This is an alternative to ass_track_set_frame_timeline. A non-positive or
+ * non-finite frame rate is rejected and leaves the existing timeline intact.
+ *
+ * \param track track
+ * \param frame_rate frames per second, greater than zero
+ * \return 0 on success, -1 on invalid input
+ */
+int ass_track_set_frame_rate(ASS_Track *track, double frame_rate);
+
+/**
+ * \brief Remove the configured frame timeline.
+ *
+ * Rendering then uses the original timestamp-based event selection.
+ *
+ * \param track track
+ */
+void ass_track_clear_frame_timeline(ASS_Track *track);
+
+/**
+ * \brief Rebuild the event-to-frame mapping table.
+ *
+ * The table is also rebuilt lazily before ass_render_frame when track events
+ * or the timeline change. It can be queried with
+ * ass_track_get_event_frame_map.
+ *
+ * \param track track
+ * \return number of mapped events, or -1 if no timeline is configured or
+ * allocation failed
+ */
+int ass_track_map_event_frames(ASS_Track *track);
+
+/**
+ * \brief Map a timestamp to a frame number using the configured timeline.
+ *
+ * Returns the last frame whose presentation timestamp is at or before the
+ * requested timestamp. Returns ASS_FRAME_INVALID if no timeline is configured
+ * or the timestamp is outside the timeline range.
+ *
+ * \param track track
+ * \param timestamp timestamp in milliseconds
+ * \return frame number or ASS_FRAME_INVALID
+ */
+long long ass_track_map_timestamp_to_frame(ASS_Track *track, long long timestamp);
+
+/**
+ * \brief Get the event-to-frame mapping table.
+ *
+ * Each row contains the event, its start time, mapped start frame, and the
+ * actual frame on which it was first rendered. RenderedFrame and
+ * LastRenderedFrame are ASS_FRAME_INVALID until the event is rendered. The
+ * returned array is owned by the track and remains valid until events or the
+ * timeline are modified.
+ *
+ * \param track track
+ * \param count receives the number of rows
+ * \return mapping table or NULL if no table has been built
+ */
+const ASS_EventFrame *ass_track_get_event_frame_map(ASS_Track *track,
+                                                    int *count);
+
+/**
+ * \brief Get aggregate mapping and deviation statistics.
+ *
+ * \param track track
+ * \param stats output structure
+ * \return 0 on success, -1 if stats is NULL
+ */
+int ass_track_get_frame_mapping_stats(ASS_Track *track,
+                                      ASS_FrameMappingStats *stats);
+
+/**
+ * \brief Clear rendered-frame and deviation state in the mapping table.
+ *
+ * Mapped frame numbers are retained. This is useful after a non-linear seek
+ * or when starting a new playback pass.
+ *
+ * \param track track
+ */
+void ass_track_reset_frame_mapping_stats(ASS_Track *track);
+
 
 /*
  * The following functions operate on track objects and do not need

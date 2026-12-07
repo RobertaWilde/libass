@@ -1,4 +1,5 @@
 libass (0.17.5)
+ * Add frame-aligned subtitle timelines for variable-frame-rate videos, with event-to-frame mapping and rendered-frame deviation reporting
  * Fix limited OOB read and write in wrap_lines_measure (GHSA-pjjp-65r7-ppgm; CVE-2026-61627)
  * Fix OOB bit clears for negative Matroska ReadOrder fields (GHSA-5gf7-wjfm-vmvm; CVE-2026-61626)
  * Fix \fay with glyph clusters

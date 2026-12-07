@@ -34,6 +34,7 @@
 #include "ass_parse.h"
 #include "ass_priv.h"
 #include "ass_shaper.h"
+#include "ass_timeline.h"
 
 #define MAX_GLYPHS_INITIAL 1024
 #define MAX_LINES_INITIAL 64
@@ -3378,19 +3379,34 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     }
 
     // render events separately
+    long long actual_frame = ASS_FRAME_INVALID;
+    bool use_frame_map = ass_timeline_begin_frame(track, now, &actual_frame);
     int cnt = 0;
     for (int i = 0; i < track->n_events; i++) {
         ASS_Event *event = track->events + i;
-        if ((event->Start <= now)
-            && (now < (event->Start + event->Duration))) {
+        bool active;
+        if (use_frame_map) {
+            ASS_EventFrame *mapping = track->frame_map + i;
+            active = (mapping->Flags & ASS_FRAME_MAP_VALID) &&
+                     actual_frame >= mapping->MappedFrame &&
+                     actual_frame < mapping->EndFrame;
+        } else {
+            active = (event->Start <= now)
+                     && (now < (event->Start + event->Duration));
+        }
+
+        if (active) {
             if (cnt >= priv->eimg_size) {
                 priv->eimg_size += 100;
                 priv->eimg =
                     realloc(priv->eimg,
                             priv->eimg_size * sizeof(EventImages));
             }
-            if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+            if (ass_render_event(&priv->state, event, priv->eimg + cnt)) {
                 cnt++;
+                if (use_frame_map)
+                    ass_timeline_mark_event(track, i, actual_frame);
+            }
         }
     }
 

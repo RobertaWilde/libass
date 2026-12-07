@@ -38,6 +38,7 @@
 #include "ass_priv.h"
 #include "ass_shaper.h"
 #include "ass_string.h"
+#include "ass_timeline.h"
 
 #define ass_atof(STR) (ass_strtod((STR),NULL))
 
@@ -71,6 +72,7 @@ void ass_free_track(ASS_Track *track)
     if (!track)
         return;
 
+    ass_timeline_free(track);
     if (track->parser_priv) {
         free(track->parser_priv->read_order_bitmap);
         free(track->parser_priv->fontname);
@@ -137,6 +139,7 @@ int ass_alloc_event(ASS_Track *track)
 
     eid = track->n_events++;
     memset(track->events + eid, 0, sizeof(ASS_Event));
+    ass_timeline_invalidate(track);
     return eid;
 }
 
@@ -144,6 +147,7 @@ void ass_free_event(ASS_Track *track, int eid)
 {
     ASS_Event *event = track->events + eid;
 
+    ass_timeline_invalidate(track);
     free(event->Name);
     free(event->Effect);
     free(event->Text);
@@ -1370,6 +1374,7 @@ cleanup:
 */
 void ass_flush_events(ASS_Track *track)
 {
+    ass_timeline_invalidate(track);
     if (track->events) {
         int eid;
         for (eid = 0; eid < track->n_events; eid++)
@@ -1419,6 +1424,8 @@ void ass_prune_events(ASS_Track *track, long long deadline)
         }
     }
     track->n_events = n_kept;
+    if (old_n_events != n_kept)
+        ass_timeline_invalidate(track);
 }
 
 #ifdef CONFIG_ICONV

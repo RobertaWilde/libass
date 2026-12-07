@@ -154,6 +154,53 @@ typedef struct ass_event {
     ASS_RenderPriv *render_priv;
 } ASS_Event;
 
+#define ASS_FRAME_INVALID (-1LL)
+
+typedef enum ass_frame_map_flags {
+    ASS_FRAME_MAP_VALID = 1 << 0,
+    ASS_FRAME_MAP_OUT_OF_RANGE = 1 << 1,
+    ASS_FRAME_MAP_SPANS_FRAMES = 1 << 2,
+    ASS_FRAME_MAP_RENDERED = 1 << 3,
+    ASS_FRAME_MAP_DEVIATION = 1 << 4,
+} ASS_FrameMapFlags;
+
+/**
+ * Frame alignment information for one subtitle event.
+ *
+ * The event pointer is non-owning and remains valid until the event list is
+ * modified. MappedFrame is the first frame whose presentation timestamp is at
+ * or after the event start, or ASS_FRAME_INVALID if the event starts after the
+ * configured timeline. EndFrame is the first frame at or after the event end;
+ * the event is displayed on frames in [MappedFrame, EndFrame).
+ */
+typedef struct ass_event_frame {
+    ASS_Event *Event;
+    int EventIndex;
+    long long Start;
+    long long MappedFrame;
+    long long RenderedFrame;
+    long long EndFrame;
+    long long LastRenderedFrame;
+    long long FrameDeviation;
+    long long TimeDeviation;
+    uint32_t Flags;
+} ASS_EventFrame;
+
+typedef struct ass_frame_mapping_stats {
+    int TimelineFrames;
+    int Events;
+    int MappedEvents;
+    int OutOfRangeEvents;
+    int RenderedEvents;
+    int DeviatedEvents;
+    long long MaxDeviationFrames;
+    long long TotalDeviationFrames;
+    long long MaxDeviationMs;
+    long long TotalDeviationMs;
+    int NonMonotonicTimestamps;
+    int BackwardSeeks;
+} ASS_FrameMappingStats;
+
 /**
  * Support for (xy-)VSFilter mangled colors
  *
@@ -301,6 +348,12 @@ typedef struct ass_track {
 
     int LayoutResX;  // overrides values from ass_set_storage_size and
     int LayoutResY;  // also takes precedence over ass_set_pixel_aspect
+
+    ASS_EventFrame *frame_map;
+    int n_frame_map;
+    int frame_map_dirty;
+    ASS_FrameMappingStats frame_map_stats;
+    struct ass_frame_timeline *frame_timeline;
 
     // New fields can be added here in new ABI-compatible library releases.
 } ASS_Track;
