@@ -20,6 +20,7 @@
 #include "ass_compat.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 #include <stdbool.h>
@@ -34,6 +35,7 @@
 #include "ass_parse.h"
 #include "ass_priv.h"
 #include "ass_shaper.h"
+#include "ass_timeline.h"
 
 #define MAX_GLYPHS_INITIAL 1024
 #define MAX_LINES_INITIAL 64
@@ -194,6 +196,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     if (render_priv->ftlibrary)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
+    free(render_priv->timeline_entries);
 
     free(render_priv->settings.default_font);
     free(render_priv->settings.default_family);
@@ -3358,6 +3361,14 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
     return next;
 }
 
+static long long event_end_timestamp(const ASS_Event *event)
+{
+    if (event->Start >= 0 &&
+        event->Duration > LLONG_MAX - event->Start)
+        return LLONG_MAX;
+    return event->Start + event->Duration;
+}
+
 /**
  * \brief render a frame
  * \param priv library handle
@@ -3379,10 +3390,25 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     // render events separately
     int cnt = 0;
-    for (int i = 0; i < track->n_events; i++) {
-        ASS_Event *event = track->events + i;
-        if ((event->Start <= now)
-            && (now < (event->Start + event->Duration))) {
+    if (priv->timeline && priv->timeline_entries &&
+        ass_timeline_get_track(priv->timeline) == track &&
+        priv->timeline_event_count != track->n_events) {
+        if (ass_timeline_set_track(priv->timeline, track) < 0) {
+            priv->timeline = NULL;
+        } else {
+            priv->timeline_event_count = track->n_events;
+        }
+    }
+    if (priv->timeline && priv->timeline_entries &&
+        ass_timeline_get_track(priv->timeline) == track) {
+        ASS_TimelineDecision decision;
+        size_t active = ass_timeline_query(priv->timeline, now,
+                                           priv->timeline_entries,
+                                           ASS_TIMELINE_ABSOLUTE_MAX_ACTIVE,
+                                           &decision);
+        for (size_t i = 0; i < active; i++) {
+            ASS_Event *event =
+                (ASS_Event *) priv->timeline_entries[i].event;
             if (cnt >= priv->eimg_size) {
                 priv->eimg_size += 100;
                 priv->eimg =
@@ -3391,6 +3417,24 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             }
             if (ass_render_event(&priv->state, event, priv->eimg + cnt))
                 cnt++;
+        }
+    } else {
+        bool cut_active = priv->cut_set && now >= priv->cut_time;
+        for (int i = 0; i < track->n_events; i++) {
+            ASS_Event *event = track->events + i;
+            if ((event->Duration > 0)
+                && (event->Start <= now)
+                && (now < event_end_timestamp(event))
+                && (!cut_active || event->Start >= priv->cut_time)) {
+                if (cnt >= priv->eimg_size) {
+                    priv->eimg_size += 100;
+                    priv->eimg =
+                        realloc(priv->eimg,
+                                priv->eimg_size * sizeof(EventImages));
+                }
+                if (ass_render_event(&priv->state, event, priv->eimg + cnt))
+                    cnt++;
+            }
         }
     }
 
@@ -3436,10 +3480,68 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     ass_frame_unref(priv->prev_images_root);
     priv->prev_images_root = NULL;
 
-    if (track->parser_priv->prune_delay >= 0)
+    if (track->parser_priv->prune_delay >= 0) {
+        int old_event_count = track->n_events;
         ass_prune_events(track, now - track->parser_priv->prune_delay);
+        if (priv->timeline &&
+            ass_timeline_get_track(priv->timeline) == track &&
+            track->n_events != old_event_count &&
+            ass_timeline_set_track(priv->timeline, track) < 0) {
+            priv->timeline = NULL;
+        } else if (priv->timeline &&
+                   ass_timeline_get_track(priv->timeline) == track &&
+                   track->n_events != old_event_count) {
+            priv->timeline_event_count = track->n_events;
+        }
+    }
 
     return priv->images_root;
+}
+
+int ass_renderer_set_timeline(ASS_Renderer *priv, ASS_Timeline *timeline)
+{
+    if (!priv)
+        return -1;
+    if (timeline && !ass_timeline_get_track(timeline))
+        return -1;
+
+    if (timeline && !priv->timeline_entries) {
+        priv->timeline_entries =
+            malloc(ASS_TIMELINE_ABSOLUTE_MAX_ACTIVE *
+                   sizeof(*priv->timeline_entries));
+        if (!priv->timeline_entries)
+            return -1;
+    }
+
+    priv->timeline = timeline;
+    priv->timeline_event_count =
+        timeline ? (int) ass_timeline_get_event_count(timeline) : 0;
+    if (timeline && priv->cut_set)
+        ass_timeline_notify_cut(timeline, priv->cut_time);
+    return 0;
+}
+
+void ass_renderer_notify_cut(ASS_Renderer *priv, long long timestamp)
+{
+    if (!priv)
+        return;
+
+    if (!priv->cut_set || timestamp > priv->cut_time)
+        priv->cut_time = timestamp;
+    priv->cut_set = true;
+
+    if (priv->timeline)
+        ass_timeline_notify_cut(priv->timeline, timestamp);
+}
+
+void ass_renderer_reset_cut(ASS_Renderer *priv)
+{
+    if (!priv)
+        return;
+
+    priv->cut_set = false;
+    if (priv->timeline)
+        ass_timeline_reset_cut(priv->timeline);
 }
 
 /**

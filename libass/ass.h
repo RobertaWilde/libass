@@ -617,6 +617,186 @@ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
 ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                             long long now, int *detect_change);
 
+/**
+ * \brief Maximum number of simultaneously displayed timeline entries.
+ *
+ * The default is deliberately small enough to keep rendering and memory
+ * bounded even with malicious or badly authored overlapping subtitles.
+ */
+#define ASS_TIMELINE_DEFAULT_MAX_ACTIVE 64
+#define ASS_TIMELINE_ABSOLUTE_MAX_ACTIVE 256
+
+/**
+ * \brief Status bits returned by ass_timeline_query().
+ */
+typedef enum {
+    ASS_TIMELINE_STATUS_OK = 0,
+    /** The active set exceeded the configured or caller-provided capacity. */
+    ASS_TIMELINE_STATUS_TRUNCATED = 1 << 0,
+    /** A cut has been announced and "now" is at or after that cut. */
+    ASS_TIMELINE_STATUS_CUT_ACTIVE = 1 << 1,
+    /** "now" is at or after the configured media duration. */
+    ASS_TIMELINE_STATUS_AFTER_MEDIA = 1 << 2,
+    /** One or more events had a non-positive or overflowing interval. */
+    ASS_TIMELINE_STATUS_INVALID_EVENTS = 1 << 3,
+    /** Events overlap in time. Overlap is allowed and is reported. */
+    ASS_TIMELINE_STATUS_OVERLAPPING_EVENTS = 1 << 4,
+    /** One or more events extend past the configured media duration. */
+    ASS_TIMELINE_STATUS_EVENTS_AFTER_MEDIA = 1 << 5,
+    /** The input event array was not sorted by start timestamp. */
+    ASS_TIMELINE_STATUS_UNSORTED_EVENTS = 1 << 6,
+} ASS_TimelineStatus;
+
+/**
+ * \brief One event selected by the timeline.
+ *
+ * event is borrowed from the array supplied to ass_timeline_set_events() or
+ * ass_timeline_set_track(). Its lifetime must exceed the timeline.
+ */
+typedef struct ass_timeline_entry {
+    const ASS_Event *event;
+    int event_id;
+    long long Start;
+    long long End;              // saturated start + duration
+    int Layer;
+    int ReadOrder;
+} ASS_TimelineEntry;
+
+/**
+ * \brief Diagnostic information about one timeline decision.
+ *
+ * active_count is exact unless TRUNCATED is set. In that case it is at least
+ * returned_count + 1, but the query stops looking for more entries as soon as
+ * the cap is proven to be exceeded. This keeps every decision's work and
+ * output bounded independently of how many events overlap.
+ */
+typedef struct ass_timeline_decision {
+    long long now;
+    long long media_duration;   // negative if not configured
+    long long cut_time;
+    uint64_t cut_generation;
+    size_t active_count;
+    size_t returned_count;
+    size_t invalid_event_count;
+    size_t overlap_count;
+    uint32_t status;
+} ASS_TimelineDecision;
+
+/**
+ * \brief Create a subtitle timeline arbiter.
+ *
+ * The timeline is independent of the renderer and can be queried directly by
+ * a player. max_active must be between 1 and ASS_TIMELINE_ABSOLUTE_MAX_ACTIVE.
+ * Passing 0 selects ASS_TIMELINE_DEFAULT_MAX_ACTIVE. Larger values are clamped
+ * to the absolute maximum.
+ *
+ * set_track/set_events and free must not run concurrently with queries.
+ * notify_cut, reset_cut and query are safe to call concurrently after the
+ * event set is installed.
+ *
+ * \param library library handle or NULL; not owned
+ * \param max_active hard active-entry limit
+ * \return timeline handle or NULL on failure
+ */
+ASS_Timeline *ass_timeline_new(ASS_Library *library, size_t max_active);
+
+/**
+ * \brief Install a snapshot of events from a track.
+ *
+ * The track and its event array must outlive the timeline or remain valid
+ * until another set_track/set_events call replaces this snapshot. Call this
+ * again after mutating or pruning the track. Returns 0 on success, -1 on
+ * invalid input or allocation failure.
+ */
+int ass_timeline_set_track(ASS_Timeline *timeline, const ASS_Track *track);
+
+/**
+ * \brief Install an event snapshot directly.
+ *
+ * Events may have arbitrary input ordering. Empty input (count == 0) is valid
+ * and clears the snapshot. Returns 0 on success, -1 on invalid input or
+ * allocation failure. On failure the previous snapshot remains installed.
+ */
+int ass_timeline_set_events(ASS_Timeline *timeline,
+                            const ASS_Event *events, size_t event_count);
+
+/**
+ * \brief Set the media duration in milliseconds.
+ *
+ * A negative duration clears the limit. Returns 0 on success, -1 on invalid
+ * input. This setter may be called concurrently with queries.
+ */
+int ass_timeline_set_media_duration(ASS_Timeline *timeline,
+                                    long long duration);
+
+/**
+ * \brief Announce a discontinuity (scene cut) at a media timestamp.
+ *
+ * For queries at or after this timestamp, events that began before the cut
+ * are excluded even if their declared interval crosses the cut. Events whose
+ * Start equals the cut timestamp are considered new and remain eligible.
+ * Timestamps are media timestamps, so frame rate and playback speed need no
+ * special handling.
+ *
+ * Multiple concurrent notifications are serialized. The latest (largest)
+ * timestamp wins; use reset_cut before seeking backwards.
+ *
+ * \return monotonically increasing cut generation
+ */
+uint64_t ass_timeline_notify_cut(ASS_Timeline *timeline,
+                                 long long timestamp);
+
+/**
+ * \brief Clear an announced cut.
+ */
+void ass_timeline_reset_cut(ASS_Timeline *timeline);
+
+/**
+ * \brief Select active events at a media timestamp.
+ *
+ * entries may be NULL only when capacity is zero. The effective cap is
+ * min(max_active, capacity). Output is ordered by Start, then Layer/ReadOrder.
+ * If more entries are active than fit, the newest-starting entries are kept
+ * and TRUNCATED is reported. No heap allocation is performed.
+ *
+ * \return number of entries written to entries
+ */
+size_t ass_timeline_query(ASS_Timeline *timeline, long long now,
+                          ASS_TimelineEntry *entries, size_t capacity,
+                          ASS_TimelineDecision *decision);
+
+/**
+ * \brief Release a timeline.
+ */
+void ass_timeline_free(ASS_Timeline *timeline);
+
+/**
+ * \brief Attach a timeline to a renderer.
+ *
+ * The timeline is not owned by the renderer. It must have been populated
+ * with ass_timeline_set_track(), and the same track must be passed to
+ * ass_render_frame() while it is attached. Call ass_renderer_set_timeline()
+ * with NULL to detach.
+ *
+ * The renderer itself retains its existing single-threaded API contract.
+ */
+int ass_renderer_set_timeline(ASS_Renderer *priv, ASS_Timeline *timeline);
+
+/**
+ * \brief Notify a renderer of a scene cut.
+ *
+ * This is a convenience path for renderers that do not attach an ASS_Timeline.
+ * If a timeline is attached, the notification is forwarded to it as well.
+ * Events starting before the cut are suppressed for frames at or after it.
+ * Timestamp is a media timestamp; frame rate and speed need no handling.
+ */
+void ass_renderer_notify_cut(ASS_Renderer *priv, long long timestamp);
+
+/**
+ * \brief Clear renderer cut state (for example after seeking backwards).
+ */
+void ass_renderer_reset_cut(ASS_Renderer *priv);
+
 
 /*
  * The following functions operate on track objects and do not need

@@ -332,6 +332,12 @@ struct ass_renderer {
     long long time;             // frame's timestamp, ms
     double par_scale_x;        // x scale applied to all glyphs to preserve text aspect ratio
 
+    ASS_Timeline *timeline;
+    ASS_TimelineEntry *timeline_entries;
+    int timeline_event_count;
+    bool cut_set;
+    long long cut_time;
+
     RenderContext state;
     CacheStore cache;
 

@@ -17,6 +17,17 @@ ass_set_line_spacing
 ass_get_available_font_providers
 ass_set_fonts
 ass_render_frame
+ass_timeline_new
+ass_timeline_set_track
+ass_timeline_set_events
+ass_timeline_set_media_duration
+ass_timeline_notify_cut
+ass_timeline_reset_cut
+ass_timeline_query
+ass_timeline_free
+ass_renderer_set_timeline
+ass_renderer_notify_cut
+ass_renderer_reset_cut
 ass_new_track
 ass_free_track
 ass_alloc_style

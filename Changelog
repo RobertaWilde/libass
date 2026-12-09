@@ -1,4 +1,7 @@
 libass (0.17.5)
+ * Add cut-aware subtitle timeline arbitration with bounded active entries
+   * ass_timeline_new and related query/cut APIs for direct player use
+   * ass_renderer_notify_cut and ass_renderer_set_timeline renderer integration
  * Fix limited OOB read and write in wrap_lines_measure (GHSA-pjjp-65r7-ppgm; CVE-2026-61627)
  * Fix OOB bit clears for negative Matroska ReadOrder fields (GHSA-5gf7-wjfm-vmvm; CVE-2026-61626)
  * Fix \fay with glyph clusters
