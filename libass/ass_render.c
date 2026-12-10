@@ -34,6 +34,7 @@
 #include "ass_parse.h"
 #include "ass_priv.h"
 #include "ass_shaper.h"
+#include "ass_font_fallback.h"
 
 #define MAX_GLYPHS_INITIAL 1024
 #define MAX_LINES_INITIAL 64
@@ -2091,6 +2092,13 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         if (!state->font)
             goto fail;
 
+        if (text_info->length >= ASS_FONT_FALLBACK_TEXT_CODEPOINTS) {
+            ass_msg(state->renderer->library, MSGL_ERR,
+                    "Event text rejected: more than %d codepoints",
+                    ASS_FONT_FALLBACK_TEXT_CODEPOINTS);
+            goto fail;
+        }
+
         if (text_info->length >= text_info->max_glyphs) {
             // Raise maximum number of glyphs
             int new_max = 2 * FFMIN(FFMAX(text_info->max_glyphs, text_info->length / 2 + 1),
@@ -2806,6 +2814,13 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     }
     if (!event->Text) {
         ass_msg(render_priv->library, MSGL_WARN, "Empty event");
+        return false;
+    }
+    if (ass_font_fallback_check_text(strlen(event->Text), 0) !=
+            ASS_FONT_SELECT_OK) {
+        ass_msg(render_priv->library, MSGL_ERR,
+                "Event text rejected: exceeds %d byte limit",
+                ASS_FONT_FALLBACK_TEXT_BYTES);
         return false;
     }
 

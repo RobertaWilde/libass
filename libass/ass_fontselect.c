@@ -41,6 +41,7 @@
 #include "ass_library.h"
 #include "ass_filesystem.h"
 #include "ass_fontselect.h"
+#include "ass_font_fallback.h"
 #include "ass_fontconfig.h"
 #include "ass_coretext.h"
 #include "ass_directwrite.h"
@@ -66,6 +67,9 @@ struct font_info {
     // how to access this face
     char *path;            // absolute path
     int index;             // font index inside font collections
+    uint64_t source_stamp; // fingerprint used to notice replaced files
+    bool source_stamp_valid;
+    bool source_changed;
 
     char *postscript_name; // can be used as an alternative to index to
                            // identify a font inside a collection
@@ -88,6 +92,9 @@ struct font_selector {
 
     // uid counter
     int uid;
+
+    // Bounded fallback decisions and rejected face/codepoint pairs.
+    ASS_FontFallbackCache *fallback;
 
     // fallbacks
     char *family_default;
@@ -370,6 +377,41 @@ static void free_font_info(ASS_FontProviderMetaData *meta)
     }
 }
 
+static bool font_source_stamp(const char *path, uint64_t *stamp)
+{
+    if (!path)
+        return false;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    struct _stat64 st;
+    if (_stat64(path, &st) != 0)
+        return false;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return false;
+#endif
+    uint64_t value = (uint64_t) st.st_size;
+    value ^= (uint64_t) st.st_mtime * UINT64_C(0x9e3779b97f4a7c15);
+#if !defined(_WIN32) || defined(__CYGWIN__)
+    value ^= (uint64_t) st.st_ino;
+#endif
+    *stamp = value;
+    return true;
+}
+
+static bool font_source_replaced(ASS_FontInfo *info)
+{
+    uint64_t stamp;
+    if (info->source_changed || !info->source_stamp_valid ||
+        !font_source_stamp(info->path, &stamp))
+        return false;
+    if (stamp == info->source_stamp)
+        return false;
+    info->source_stamp = stamp;
+    info->source_changed = true;
+    return true;
+}
+
 /**
  * \brief Add a font to a font provider.
  * \param provider the font provider
@@ -389,6 +431,8 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     ASS_FontSelector *selector = provider->parent;
     ASS_FontInfo *info = NULL;
     ASS_FontProviderMetaData implicit_meta = {0};
+
+    ass_font_fallback_lock(selector->fallback);
 
     if (!meta->n_family) {
         FT_Face face;
@@ -505,6 +549,8 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
         info->path = strdup(path);
         if (info->path == NULL)
             goto error;
+        info->source_stamp_valid = font_source_stamp(path,
+                                                     &info->source_stamp);
     }
 
     info->index = index;
@@ -512,10 +558,12 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     info->provider = provider;
 
     selector->n_font++;
+    ass_font_fallback_clear(selector->fallback);
 
     free_font_info(&implicit_meta);
     free(implicit_meta.postscript_name);
 
+    ass_font_fallback_unlock(selector->fallback);
     return true;
 
 error:
@@ -526,6 +574,7 @@ error:
     free(implicit_meta.postscript_name);
     provider->funcs.destroy_font(data);
 
+    ass_font_fallback_unlock(selector->fallback);
     return false;
 }
 
@@ -560,6 +609,8 @@ void ass_font_provider_free(ASS_FontProvider *provider)
     int i;
     ASS_FontSelector *selector = provider->parent;
 
+    ass_font_fallback_lock(selector->fallback);
+
     // free all fonts and mark their entries
     for (i = 0; i < selector->n_font; i++) {
         ASS_FontInfo *info = selector->font_infos + i;
@@ -579,6 +630,8 @@ void ass_font_provider_free(ASS_FontProvider *provider)
     if (provider->funcs.destroy_provider)
         provider->funcs.destroy_provider(provider->priv);
 
+    ass_font_fallback_clear(selector->fallback);
+    ass_font_fallback_unlock(selector->fallback);
     free(provider);
 }
 
@@ -757,7 +810,21 @@ find_font(ASS_FontSelector *priv,
                 // We want to be able to match even if the closest variant
                 // does not have the requested glyph, but another member
                 // of the family has the glyph.
-                if (!check_glyph(font, code))
+                bool replaced = font_source_replaced(font);
+                if (replaced) {
+                    ass_msg(priv->library, MSGL_WARN,
+                            "Font source changed on disk: uid=%d path=%s",
+                            font->uid, font->path);
+                    ass_font_fallback_clear(priv->fallback);
+                }
+                if (!font->source_changed && !check_glyph(font, code))
+                    continue;
+
+                // Metadata can lie or become stale if the font file was
+                // replaced. Rejections are recorded after a real glyph
+                // lookup in ass_font_select_face.
+                if (ass_font_fallback_is_rejected(priv->fallback,
+                                                  font->uid, code))
                     continue;
 
                 score_min = score;
@@ -814,7 +881,8 @@ static char *select_font(ASS_FontSelector *priv,
                          const char *family, bool match_extended_family,
                          unsigned bold, unsigned italic,
                          int *index, char **postscript_name, int *uid,
-                         ASS_FontStream *stream, uint32_t code)
+                         ASS_FontStream *stream, uint32_t code,
+                         bool *name_match_out)
 {
     ASS_FontProvider *default_provider = priv->default_provider;
     ASS_FontProviderMetaData meta = {0};
@@ -843,6 +911,8 @@ static char *select_font(ASS_FontSelector *priv,
     result = find_font(priv, meta, match_extended_family,
                        bold, italic, index, postscript_name, uid,
                        stream, code, &name_match);
+    if (name_match_out)
+        *name_match_out = name_match;
 
     // If no matching font was found, it might not exist in the font list
     // yet. Call the match_fonts callback to fill in the missing fonts
@@ -871,6 +941,63 @@ static char *select_font(ASS_FontSelector *priv,
     return result;
 }
 
+/*
+ * Last-resort search across the whole font database. This is used when the
+ * requested family is absent and no platform fallback exists, for example
+ * when only embedded fonts are available. It may return a font with an
+ * unrelated name, but only if the font really contains the codepoint.
+ */
+static char *find_any_font(ASS_FontSelector *priv,
+                           unsigned bold, unsigned italic,
+                           int *index, char **postscript_name, int *uid,
+                           ASS_FontStream *stream, uint32_t code)
+{
+    ASS_FontInfo req = {0};
+    ASS_FontInfo *selected = NULL;
+    unsigned score_min = UINT_MAX;
+
+    req.style_flags = italic ? FT_STYLE_FLAG_ITALIC : 0;
+    req.weight = bold;
+
+    for (int i = 0; i < priv->n_font; i++) {
+        ASS_FontInfo *font = &priv->font_infos[i];
+        if (ass_font_fallback_is_rejected(priv->fallback, font->uid, code))
+            continue;
+        unsigned score = font_attributes_similarity(font, &req);
+        if (selected && score >= score_min)
+            continue;
+        if (font_source_replaced(font)) {
+            ass_msg(priv->library, MSGL_WARN,
+                    "Font source changed on disk: uid=%d path=%s",
+                    font->uid, font->path);
+            ass_font_fallback_clear(priv->fallback);
+        }
+        if (!font->source_changed && !check_glyph(font, code))
+            continue;
+        score_min = score;
+        selected = font;
+    }
+
+    if (!selected)
+        return NULL;
+
+    ASS_FontProvider *provider = selected->provider;
+    *postscript_name = selected->postscript_name;
+    *uid = selected->uid;
+    if (provider->funcs.get_font_index)
+        *index = provider->funcs.get_font_index(selected->priv);
+    else
+        *index = selected->index;
+
+    if (selected->path == NULL) {
+        stream->func = provider->funcs.get_data;
+        stream->priv = selected->priv;
+        return selected->postscript_name ? selected->postscript_name :
+            selected->families[0];
+    }
+    return selected->path;
+}
+
 
 /**
  * \brief Find a font. Use default family or path if necessary.
@@ -894,11 +1021,11 @@ char *ass_font_select(ASS_FontSelector *priv,
 
     if (family && *family)
         res = select_font(priv, family, false, bold, italic, index,
-                postscript_name, uid, data, code);
+                postscript_name, uid, data, code, NULL);
 
     if (!res && priv->family_default) {
         res = select_font(priv, priv->family_default, false, bold,
-                italic, index, postscript_name, uid, data, code);
+                italic, index, postscript_name, uid, data, code, NULL);
         if (res)
             ass_msg(priv->library, MSGL_WARN, "fontselect: Using default "
                     "font family: (%s, %d, %d) -> %s, %d, %s",
@@ -915,8 +1042,22 @@ char *ass_font_select(ASS_FontSelector *priv,
 
         if (fallback_family) {
             res = select_font(priv, fallback_family, true, bold, italic,
-                    index, postscript_name, uid, data, code);
+                    index, postscript_name, uid, data, code, NULL);
             free(fallback_family);
+        }
+    }
+
+    if (!res) {
+        char *psname = NULL;
+        int fallback_index = 0, fallback_uid = 0;
+        ASS_FontStream fallback_stream = {0};
+        res = find_any_font(priv, bold, italic, &fallback_index, &psname,
+                            &fallback_uid, &fallback_stream, code);
+        if (res) {
+            *index = fallback_index;
+            *postscript_name = psname;
+            *uid = fallback_uid;
+            *data = fallback_stream;
         }
     }
 
@@ -939,6 +1080,394 @@ char *ass_font_select(ASS_FontSelector *priv,
                 "(%s, %d, %d)", code, family, bold, italic);
 
     return res;
+}
+
+static bool make_fallback_candidate(ASS_FontSelector *priv,
+                                    const ASS_Font *font, uint32_t code,
+                                    ASS_FontFallbackCandidate *candidate,
+                                    ASS_FontSelectStatus *status)
+{
+    const char *family = font->desc.family.str;
+    unsigned bold = font->desc.bold;
+    unsigned italic = font->desc.italic;
+    ASS_FontProvider *default_provider = priv->default_provider;
+    bool found_name_match = false;
+    char *res = NULL;
+    char *postscript_name = NULL;
+
+    memset(candidate, 0, sizeof(*candidate));
+
+    if (family && *family) {
+        bool name_match = false;
+        res = select_font(priv, family, false, bold, italic,
+                          &candidate->index, &postscript_name,
+                          &candidate->uid, &candidate->stream, code,
+                          &name_match);
+        found_name_match |= name_match;
+    }
+
+    if (!res && priv->family_default) {
+        bool name_match = false;
+        res = select_font(priv, priv->family_default, false, bold, italic,
+                          &candidate->index, &postscript_name,
+                          &candidate->uid, &candidate->stream, code,
+                          &name_match);
+        found_name_match |= name_match;
+    }
+
+    if (!res && default_provider && default_provider->funcs.get_fallback) {
+        const char *search_family = family;
+        if (!search_family || !*search_family)
+            search_family = "Arial";
+        char *fallback_family = default_provider->funcs.get_fallback(
+                default_provider->priv, priv->library, search_family, code);
+        if (fallback_family) {
+            bool name_match = false;
+            res = select_font(priv, fallback_family, true, bold, italic,
+                              &candidate->index, &postscript_name,
+                              &candidate->uid, &candidate->stream, code,
+                              &name_match);
+            found_name_match |= name_match;
+            free(fallback_family);
+        }
+    }
+
+    if (!res) {
+        res = find_any_font(priv, bold, italic, &candidate->index,
+                            &postscript_name, &candidate->uid,
+                            &candidate->stream, code);
+        if (res)
+            found_name_match = true;
+    }
+
+    if (!res && priv->path_default &&
+        !ass_font_fallback_is_rejected(priv->fallback, -1, code)) {
+        candidate->path = strdup(priv->path_default);
+        if (!candidate->path)
+            goto error;
+        candidate->index = priv->index_default;
+        candidate->uid = -1;
+        candidate->stream = (ASS_FontStream) {0};
+        *status = ASS_FONT_SELECT_OK;
+        return true;
+    }
+
+    if (!res) {
+        *status = (priv->n_font && found_name_match) ?
+            ASS_FONT_SELECT_NO_GLYPH : ASS_FONT_SELECT_NO_FONT;
+        return false;
+    }
+
+    candidate->path = strdup(res);
+    if (!candidate->path)
+        goto error;
+    if (postscript_name) {
+        char *psname = strdup(postscript_name);
+        if (!psname)
+            goto error;
+        candidate->postscript_name = psname;
+    }
+    *status = ASS_FONT_SELECT_OK;
+    return true;
+
+error:
+    ass_font_fallback_candidate_done(candidate);
+    *status = ASS_FONT_SELECT_INTERNAL_ERROR;
+    return false;
+}
+
+static FT_Face open_fallback_candidate(ASS_FontSelector *priv,
+                                       const ASS_FontFallbackCandidate *candidate)
+{
+    FT_Face face;
+    if (candidate->stream.func) {
+        face = ass_face_stream(priv->library, priv->ftlibrary,
+                               candidate->path, &candidate->stream,
+                               candidate->index);
+    } else {
+        face = ass_face_open(priv->library, priv->ftlibrary,
+                             candidate->path, candidate->postscript_name,
+                             candidate->index);
+    }
+    return face;
+}
+
+#define FALLBACK_MAX_OUTLINE_POINTS (1 << 14)
+#define FALLBACK_MAX_OUTLINE_CONTOURS (1 << 14)
+#define FALLBACK_MAX_LOCA_BYTES (16 << 20)
+
+static bool validate_sfnt_structure(FT_Face face)
+{
+    if (!FT_IS_SFNT(face))
+        return true;
+
+    TT_Header *head = FT_Get_Sfnt_Table(face, FT_SFNT_HEAD);
+    TT_MaxProfile *maxp = FT_Get_Sfnt_Table(face, FT_SFNT_MAXP);
+    if (!head || !maxp || maxp->numGlyphs != face->num_glyphs)
+        return false;
+
+    FT_ULong loca_len = 0;
+    FT_ULong glyf_len = 0;
+    FT_Error error = FT_Load_Sfnt_Table(face, FT_MAKE_TAG('l', 'o', 'c', 'a'),
+                                        0, NULL, &loca_len);
+    if (error == FT_Err_Table_Missing)
+        return true; // CFF/CFF2 outlines have no loca/glyf tables.
+    if (error != FT_Err_Ok ||
+        FT_Load_Sfnt_Table(face, FT_MAKE_TAG('g', 'l', 'y', 'f'),
+                           0, NULL, &glyf_len) != FT_Err_Ok)
+        return false;
+
+    size_t entry_size = head->Index_To_Loc_Format ? 4 : 2;
+    size_t entries = (size_t) maxp->numGlyphs + 1;
+    if (entries > SIZE_MAX / entry_size ||
+        entries * entry_size > loca_len ||
+        loca_len > FALLBACK_MAX_LOCA_BYTES)
+        return false;
+
+    FT_Byte *loca = malloc(loca_len);
+    if (!loca)
+        return false;
+    if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('l', 'o', 'c', 'a'),
+                           0, loca, &loca_len) != FT_Err_Ok) {
+        free(loca);
+        return false;
+    }
+
+    uint64_t previous = 0;
+    bool valid = true;
+    for (size_t i = 0; i < entries; i++) {
+        uint64_t offset;
+        if (entry_size == 2) {
+            const FT_Byte *raw = loca + i * 2;
+            offset = ((uint64_t) raw[0] << 8 | raw[1]) * 2;
+        } else {
+            const FT_Byte *raw = loca + i * 4;
+            offset = (uint64_t) raw[0] << 24 | (uint64_t) raw[1] << 16 |
+                (uint64_t) raw[2] << 8 | raw[3];
+        }
+        if (offset < previous || offset > glyf_len) {
+            valid = false;
+            break;
+        }
+        previous = offset;
+    }
+    free(loca);
+    return valid;
+}
+
+static ASS_FontSelectStatus validate_fallback_face(FT_Face face,
+                                                   uint32_t code)
+{
+    static const FT_Int32 load_flags =
+        FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING |
+        FT_LOAD_IGNORE_TRANSFORM | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH;
+
+    if (!face || !FT_IS_SCALABLE(face) || face->num_glyphs <= 0 ||
+        !validate_sfnt_structure(face))
+        return ASS_FONT_SELECT_INVALID_FONT;
+
+    if (code == 0) {
+        if (face->num_charmaps == 0 ||
+            FT_Load_Glyph(face, 0, load_flags) != FT_Err_Ok)
+            return ASS_FONT_SELECT_INVALID_FONT;
+
+        // A base face is used for arbitrary text, so .notdef alone is not
+        // enough to establish that its glyph table is usable. Probe a small,
+        // evenly spread sample; per-codepoint candidates get the stronger
+        // exact-glyph check below.
+        FT_Long glyph_count = face->num_glyphs;
+        FT_Long probes = FFMIN(glyph_count, 8);
+        for (FT_Long i = 1; i <= probes; i++) {
+            FT_UInt glyph = (FT_UInt) ((uint64_t) i * glyph_count /
+                                       (probes + 1));
+            if (FT_Load_Glyph(face, glyph, load_flags) != FT_Err_Ok)
+                return ASS_FONT_SELECT_INVALID_FONT;
+        }
+
+        // Corrupt loca tables can make every glyph load as an empty outline
+        // without returning an error. Require at least one printable cmap
+        // entry to produce real geometry.
+        int drawable = 0;
+        FT_ULong charcode = 0;
+        FT_UInt glyph = 0;
+        charcode = FT_Get_First_Char(face, &glyph);
+        for (int i = 0; charcode && i < 128; i++) {
+            if (glyph && charcode > 0x20 && charcode <= 0x10FFFF) {
+                if (FT_Load_Glyph(face, glyph, load_flags) == FT_Err_Ok &&
+                    face->glyph->format == FT_GLYPH_FORMAT_OUTLINE &&
+                    face->glyph->outline.n_points > 0) {
+                    drawable++;
+                    break;
+                }
+            }
+            charcode = FT_Get_Next_Char(face, charcode, &glyph);
+        }
+        if (!drawable)
+            return ASS_FONT_SELECT_INVALID_FONT;
+
+        static const uint32_t common[] = {
+            'A', '0', 0x00C0, 0x0100, 0x0410,
+            0x05D0, 0x0627, 0x0905, 0x3042,
+            0x4E2D, 0xAC00,
+        };
+        for (size_t i = 0; i < sizeof(common) / sizeof(common[0]); i++) {
+            uint32_t mapped_code = ass_font_index_magic(face, common[i]);
+            FT_UInt common_glyph = mapped_code ?
+                FT_Get_Char_Index(face, mapped_code) : 0;
+            if (common_glyph &&
+                FT_Load_Glyph(face, common_glyph, load_flags) != FT_Err_Ok)
+                return ASS_FONT_SELECT_INVALID_FONT;
+        }
+        return ASS_FONT_SELECT_OK;
+    }
+
+    if (face->num_charmaps == 0)
+        return ASS_FONT_SELECT_NO_GLYPH;
+
+    uint32_t mapped = ass_font_index_magic(face, code);
+    FT_UInt glyph = mapped ? FT_Get_Char_Index(face, mapped) : 0;
+
+    // Some fonts have a broken preferred cmap but usable alternates.
+    if (!glyph) {
+        for (int i = 0; i < face->num_charmaps; i++) {
+            FT_Set_Charmap(face, face->charmaps[i]);
+            mapped = ass_font_index_magic(face, code);
+            glyph = mapped ? FT_Get_Char_Index(face, mapped) : 0;
+            if (glyph)
+                break;
+        }
+    }
+
+    if (!glyph)
+        return ASS_FONT_SELECT_NO_GLYPH;
+    if (glyph >= (FT_UInt) face->num_glyphs ||
+        FT_Load_Glyph(face, glyph, load_flags) != FT_Err_Ok)
+        return ASS_FONT_SELECT_INVALID_FONT;
+
+    FT_GlyphSlot slot = face->glyph;
+    if (slot && slot->format == FT_GLYPH_FORMAT_OUTLINE &&
+        slot->outline.n_points == 0 && slot->metrics.horiAdvance == 0)
+        return ASS_FONT_SELECT_NO_GLYPH;
+    if (slot && slot->format == FT_GLYPH_FORMAT_OUTLINE &&
+        (slot->outline.n_points > FALLBACK_MAX_OUTLINE_POINTS ||
+         slot->outline.n_contours > FALLBACK_MAX_OUTLINE_CONTOURS))
+        return ASS_FONT_SELECT_INVALID_FONT;
+
+    return ASS_FONT_SELECT_OK;
+}
+
+const char *ass_font_select_status_name(ASS_FontSelectStatus status)
+{
+    switch (status) {
+    case ASS_FONT_SELECT_OK:
+        return "ok";
+    case ASS_FONT_SELECT_NO_FONT:
+        return "no-font";
+    case ASS_FONT_SELECT_NO_GLYPH:
+        return "no-glyph";
+    case ASS_FONT_SELECT_INVALID_FONT:
+        return "invalid-font";
+    case ASS_FONT_SELECT_TEXT_TOO_LONG:
+        return "text-too-long";
+    default:
+        return "internal-error";
+    }
+}
+
+ASS_FontSelectStatus ass_font_select_face(ASS_FontSelector *priv,
+                                          const ASS_Font *font, uint32_t code,
+                                          FT_Face *face, int *uid)
+{
+    if (!priv || !font || !face || !uid || !priv->fallback)
+        return ASS_FONT_SELECT_INTERNAL_ERROR;
+    *face = NULL;
+    *uid = 0;
+
+    const char *family = font->desc.family.str;
+    ASS_FontFallbackKey key = {
+        .family = family ? family : "",
+        .bold = font->desc.bold,
+        .italic = font->desc.italic,
+        .codepoint = code,
+    };
+    ASS_FontSelectStatus status = ASS_FONT_SELECT_NO_FONT;
+    ASS_FontSelectStatus last_failure = ASS_FONT_SELECT_OK;
+
+    ass_font_fallback_lock(priv->fallback);
+    for (int attempt = 0; attempt < 64; attempt++) {
+        ASS_FontFallbackCandidate candidate = {0};
+        bool cached = ass_font_fallback_get(priv->fallback, &key, &status,
+                                            &candidate);
+        if (cached && status != ASS_FONT_SELECT_OK) {
+            last_failure = status;
+            goto done;
+        }
+
+        if (cached &&
+            ass_font_fallback_is_rejected(priv->fallback,
+                                          candidate.uid, code)) {
+            ass_font_fallback_candidate_done(&candidate);
+            cached = false;
+        }
+
+        if (!cached) {
+            if (!make_fallback_candidate(priv, font, code, &candidate,
+                                         &status)) {
+                last_failure = status;
+                goto done;
+            }
+        }
+
+        FT_Face opened = open_fallback_candidate(priv, &candidate);
+        if (!opened) {
+            ass_msg(priv->library, MSGL_WARN,
+                    "font fallback rejected unreadable font: uid=%d family=%s "
+                    "glyph=0x%X", candidate.uid, key.family, code);
+            ass_font_fallback_reject(priv->fallback,
+                                     candidate.uid, code);
+            last_failure = ASS_FONT_SELECT_INVALID_FONT;
+            ass_font_fallback_candidate_done(&candidate);
+            continue;
+        }
+
+        ass_charmap_magic(priv->library, opened);
+        status = validate_fallback_face(opened, code);
+        if (status != ASS_FONT_SELECT_OK) {
+            ass_msg(priv->library, MSGL_WARN,
+                    "font fallback rejected candidate: uid=%d family=%s "
+                    "glyph=0x%X reason=%s", candidate.uid, key.family, code,
+                    ass_font_select_status_name(status));
+            FT_Done_Face(opened);
+            ass_font_fallback_reject(priv->fallback,
+                                     candidate.uid, code);
+            last_failure = status;
+            ass_font_fallback_candidate_done(&candidate);
+            continue;
+        }
+
+        ass_font_fallback_put(priv->fallback, &key, ASS_FONT_SELECT_OK,
+                              &candidate);
+        *face = opened;
+        *uid = candidate.uid;
+        ass_msg(priv->library, MSGL_INFO,
+                "font fallback: family=%s glyph=0x%X -> uid=%d",
+                key.family, code, candidate.uid);
+        ass_font_fallback_candidate_done(&candidate);
+        ass_font_fallback_unlock(priv->fallback);
+        return ASS_FONT_SELECT_OK;
+    }
+
+    last_failure = ASS_FONT_SELECT_INTERNAL_ERROR;
+
+done:
+    if (last_failure == ASS_FONT_SELECT_OK)
+        last_failure = status;
+    ass_font_fallback_put(priv->fallback, &key, last_failure, NULL);
+    ass_msg(priv->library, MSGL_ERR,
+            "font fallback exhausted: family=%s glyph=0x%X reason=%s",
+            key.family, code, ass_font_select_status_name(last_failure));
+    ass_font_fallback_unlock(priv->fallback);
+    return last_failure;
 }
 
 
@@ -1079,6 +1608,9 @@ ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfo
     priv->library = library;
     priv->ftlibrary = ftlibrary;
     priv->uid = 1;
+    priv->fallback = ass_font_fallback_cache_new(0, 0);
+    if (priv->fallback == NULL)
+        goto fail;
     priv->family_default = family ? strdup(family) : NULL;
     priv->path_default = path ? strdup(path) : NULL;
     priv->index_default = 0;
@@ -1124,6 +1656,7 @@ fail:
 
     free(priv->family_default);
     free(priv->path_default);
+    ass_font_fallback_cache_free(priv->fallback);
 
     free(priv);
 
@@ -1168,6 +1701,7 @@ void ass_fontselect_free(ASS_FontSelector *priv)
     free(priv->font_infos);
     free(priv->path_default);
     free(priv->family_default);
+    ass_font_fallback_cache_free(priv->fallback);
 
     free(priv);
 }

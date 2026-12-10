@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid76679",
+  "B": "/home/dev/feedback/uid76679",
+  "sha": "9ad8946d884e84dc752fef72b5f1570e6ac3a473",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "libass",
+    "repo": "libass",
+    "sha": "9ad8946d884e84dc752fef72b5f1570e6ac3a473"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "libass",
+    "cloneUrl": "https://github.com/RobertaWilde/libass.git"
+  },
+  "at": "2026-12-10T02:31:58.642Z"
+}

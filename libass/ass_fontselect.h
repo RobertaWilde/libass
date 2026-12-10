@@ -244,6 +244,21 @@ struct ass_font_mapping {
 void ass_map_font(const ASS_FontMapping *map, int len, const char *name,
                   ASS_FontProviderMetaData *meta);
 
+/**
+ * Font selection failures. These are stable, observable outcomes of the
+ * fallback path and are safe to log or surface to callers.
+ */
+typedef enum {
+    ASS_FONT_SELECT_OK = 0,
+    ASS_FONT_SELECT_NO_FONT,
+    ASS_FONT_SELECT_NO_GLYPH,
+    ASS_FONT_SELECT_INVALID_FONT,
+    ASS_FONT_SELECT_TEXT_TOO_LONG,
+    ASS_FONT_SELECT_INTERNAL_ERROR,
+} ASS_FontSelectStatus;
+
+typedef struct ass_font_fallback_cache ASS_FontFallbackCache;
+
 ASS_FontSelector *
 ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfonts,
                     const char *family, const char *path, const char *config,
@@ -251,6 +266,27 @@ ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfo
 char *ass_font_select(ASS_FontSelector *priv,
                       const ASS_Font *font, int *index, char **postscript_name,
                       int *uid, ASS_FontStream *data, uint32_t code);
+
+/**
+ * Resolve the requested font for a codepoint and return an already opened,
+ * validated face. Candidates whose metadata claims coverage but whose actual
+ * glyph is absent or cannot be loaded are rejected and the search continues.
+ *
+ * The returned face is owned by the caller and must be released with
+ * FT_Done_Face.
+ *
+ * \param priv font selector
+ * \param font logical font request
+ * \param code Unicode codepoint; zero requests the base face
+ * \param face output, owned by caller
+ * \param uid output, database id of the selected face
+ * \return status; ASS_FONT_SELECT_OK only if out_face covers code
+ */
+ASS_FontSelectStatus ass_font_select_face(ASS_FontSelector *priv,
+                                          const ASS_Font *font, uint32_t code,
+                                          FT_Face *face, int *uid);
+
+const char *ass_font_select_status_name(ASS_FontSelectStatus status);
 void ass_fontselect_free(ASS_FontSelector *priv);
 
 // Font provider functions

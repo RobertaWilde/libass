@@ -55,6 +55,7 @@ libass_src = files(
     'ass_drawing.c',
     'ass_filesystem.c',
     'ass_font.c',
+    'ass_font_fallback.c',
     'ass_fontselect.c',
     'ass_library.c',
     'ass_outline.c',

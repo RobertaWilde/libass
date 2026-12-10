@@ -1,9 +1,18 @@
 if ENABLE_TEST
 noinst_PROGRAMS += test/test
+check_PROGRAMS += test/font_fallback_test
+TESTS += test/font_fallback_test
 endif
 test_test_SOURCES = test/test.c
 test_test_LDADD = libass/libass.la
 test_test_LDFLAGS = $(AM_LDFLAGS) $(LIBPNG_LIBS) -static
+
+test_font_fallback_test_SOURCES = test/font_fallback_test.c
+test_font_fallback_test_CPPFLAGS = $(AM_CPPFLAGS) \
+    -DTEST_FONT1=\"$(abs_top_srcdir)/compare/test/font1.ttf\" \
+    -DTEST_FONT2=\"$(abs_top_srcdir)/compare/test/font2.otf\"
+test_font_fallback_test_LDADD = libass/libass_internal.la
+test_font_fallback_test_LDFLAGS = $(AM_LDFLAGS) -static
 
 if ENABLE_PROFILE
 noinst_PROGRAMS += profile/profile

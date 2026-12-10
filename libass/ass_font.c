@@ -442,8 +442,10 @@ read_stream_font(FT_Stream stream, unsigned long offset, unsigned char *buffer,
 {
     ASS_FontStream *font = (ASS_FontStream *)stream->descriptor.pointer;
 
-    font->func(font->priv, buffer, offset, count);
-    return count;
+    if (!buffer)
+        return 0;
+    size_t read = font->func(font->priv, buffer, offset, count);
+    return (unsigned long) read;
 }
 
 static void
@@ -498,42 +500,41 @@ FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
  */
 static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
 {
-    char *path;
-    char *postscript_name = NULL;
-    int i, index, uid;
-    ASS_FontStream stream = { NULL, NULL };
+    int i, uid;
     FT_Face face;
     int ret = -1;
 
     if (font->n_faces == ASS_FONT_MAX_FACES)
         return -1;
 
-    path = ass_font_select(fontsel, font, &index,
-            &postscript_name, &uid, &stream, ch);
-
-    if (!path)
+    ASS_FontSelectStatus status = ass_font_select_face(fontsel, font, ch,
+                                                       &face, &uid);
+    if (status != ASS_FONT_SELECT_OK)
         return -1;
 
     for (i = 0; i < font->n_faces; i++) {
         if (font->faces_uid[i] == uid) {
-            ass_msg(font->library, MSGL_INFO,
-                    "Got a font face that already is available! Skipping.");
-            return i;
+            FT_Face old_face = font->faces[i];
+            FT_UInt glyph = 0;
+            if (ch) {
+                uint32_t mapped = ass_font_index_magic(old_face, ch);
+                glyph = mapped ? FT_Get_Char_Index(old_face, mapped) : 0;
+            }
+            if (!ch || glyph) {
+                ass_msg(font->library, MSGL_INFO,
+                        "Got a font face that already is available! Skipping.");
+                FT_Done_Face(face);
+                return i;
+            }
+
+            // The font source may have been replaced between loads. Keep the
+            // old face for glyphs it already serves and add the new version
+            // for the codepoint that caused this fallback.
+            ass_msg(font->library, MSGL_WARN,
+                    "Font face uid %d was replaced; loading updated source", uid);
         }
     }
 
-    if (stream.func) {
-        face = ass_face_stream(font->library, font->ftlibrary, path,
-                               &stream, index);
-    } else {
-        face = ass_face_open(font->library, font->ftlibrary, path,
-                             postscript_name, index);
-    }
-
-    if (!face)
-        return -1;
-
-    ass_charmap_magic(font->library, face);
     set_font_metrics(face);
 
     font->faces[font->n_faces] = face;
