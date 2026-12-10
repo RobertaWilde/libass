@@ -33,6 +33,7 @@
 #include "ass_font.h"
 #include "ass_bitmap.h"
 #include "ass_cache.h"
+#include "ass_diag.h"
 #include "ass_utils.h"
 #include "ass_fontselect.h"
 #include "ass_library.h"
@@ -338,6 +339,8 @@ struct ass_renderer {
     BitmapEngine engine;
 
     ASS_Style user_override_style;
+
+    ASS_DiagLog *diag;
 };
 
 typedef struct render_priv {

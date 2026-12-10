@@ -1,9 +1,15 @@
 if ENABLE_TEST
 noinst_PROGRAMS += test/test
+check_PROGRAMS += test/diag_test
+TESTS += test/diag_test
 endif
 test_test_SOURCES = test/test.c
 test_test_LDADD = libass/libass.la
 test_test_LDFLAGS = $(AM_LDFLAGS) $(LIBPNG_LIBS) -static
+
+test_diag_test_SOURCES = test/diag_test.c
+test_diag_test_LDADD = libass/libass.la
+test_diag_test_LDFLAGS = $(AM_LDFLAGS) -static
 
 if ENABLE_PROFILE
 noinst_PROGRAMS += profile/profile

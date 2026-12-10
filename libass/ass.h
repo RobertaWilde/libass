@@ -617,6 +617,203 @@ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
 ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                             long long now, int *detect_change);
 
+/*
+ * Subtitle synchronization diagnostics
+ *
+ * These APIs provide a small, bounded, authenticated record of subtitle
+ * synchronization problems.  A record identifies the subtitle track and the
+ * exact event that was under consideration, and stores the frame timestamp,
+ * the event's own timestamps and an explicit synchronization offset.
+ *
+ * Records are fixed-size and have their own hard size limits.  They are
+ * authenticated with HMAC-SHA256 when captured; records which fail
+ * ass_diag_verify() must not be trusted.  Export is limited both by the caller
+ * supplied capacity and by a configured per-window byte budget.
+ */
+
+/** Size in bytes of one serialized diagnostic record. */
+#define ASS_DIAG_RECORD_SIZE 256
+/** Maximum number of track-name bytes stored in one record. */
+#define ASS_DIAG_TRACK_NAME_MAX 48
+/** Maximum number of event-text preview bytes stored in one record. */
+#define ASS_DIAG_TEXT_PREVIEW_MAX 64
+/** Number of event-text digest bytes stored in one record. */
+#define ASS_DIAG_TEXT_HASH_SIZE 16
+
+/** Default total size of the in-memory record ring. */
+#define ASS_DIAG_DEFAULT_MAX_BYTES (64 * 1024)
+/** Hard upper bound for the in-memory record ring. */
+#define ASS_DIAG_MAX_BYTES (1024 * 1024)
+/** Default number of bytes which may be exported per reporting window. */
+#define ASS_DIAG_DEFAULT_REPORT_BUDGET (4 * 1024)
+
+/** Minimum accepted HMAC key length. */
+#define ASS_DIAG_MIN_KEY_BYTES 16
+/** Maximum accepted HMAC key length. */
+#define ASS_DIAG_MAX_KEY_BYTES 64
+
+/** Use in ass_diag_report() to derive the offset from the selected event. */
+#define ASS_DIAG_OFFSET_UNKNOWN INT64_MIN
+
+typedef enum ASS_DiagReason {
+    ASS_DIAG_REASON_UNKNOWN = 0,
+    /** Subtitles are visibly early or late relative to the video/audio. */
+    ASS_DIAG_REASON_DESYNC = 1,
+    /** The expected subtitle event is not present in the active time range. */
+    ASS_DIAG_REASON_MISSING_EVENT = 2,
+    /** An event has invalid or overflowing timing information. */
+    ASS_DIAG_REASON_INVALID_TIMING = 3,
+    /** The subtitle track changed at an unexpected time. */
+    ASS_DIAG_REASON_TRACK_CHANGED = 4,
+    /** Rendering of a selected subtitle event failed. */
+    ASS_DIAG_REASON_RENDER_FAILURE = 5,
+    /** Host-specific reason. */
+    ASS_DIAG_REASON_OTHER = 6,
+    // New enum values can be added here in new ABI-compatible releases.
+} ASS_DiagReason;
+
+/**
+ * \brief Configuration for a renderer's diagnostic ring.
+ *
+ * A key is mandatory.  The same key must be available to the receiving side
+ * for integrity verification.  key_id is included in each record so a service
+ * can select the correct rotating key.
+ */
+typedef struct ass_diag_config {
+    /** Total ring size.  Zero selects ASS_DIAG_DEFAULT_MAX_BYTES. */
+    size_t max_bytes;
+    /**
+     * Maximum bytes exported per report_interval_ms window.
+     * Zero selects ASS_DIAG_DEFAULT_REPORT_BUDGET.
+     */
+    size_t report_budget_bytes;
+    /** Reporting window length in milliseconds. */
+    uint32_t report_interval_ms;
+    /** Identifier of the HMAC key, included in every record. */
+    uint32_t key_id;
+    /** HMAC-SHA256 key.  The key is copied and never included in records. */
+    const unsigned char *key;
+    /** HMAC key length; must be between 16 and 64 bytes. */
+    size_t key_len;
+} ASS_DiagConfig;
+
+/** Decoded view of one authenticated diagnostic record. */
+typedef struct ass_diag_record {
+    uint64_t sequence;
+    int64_t frame_time_ms;
+    int64_t event_start_ms;
+    int64_t event_duration_ms;
+    int64_t sync_offset_ms;
+    uint64_t track_hash;
+    uint32_t event_index;
+    uint32_t read_order;
+    int32_t layer;
+    int32_t style;
+    uint32_t track_event_count;
+    uint32_t active_event_count;
+    ASS_DiagReason reason;
+    /** Full event text length before the preview is truncated. */
+    uint32_t text_length;
+    /** Full track-name length before the stored name is truncated. */
+    uint32_t track_name_length;
+    uint32_t key_id;
+    /** Prefix of a SHA256 digest over up to the first 1 MiB of event text. */
+    unsigned char text_hash[ASS_DIAG_TEXT_HASH_SIZE];
+    char track_name[ASS_DIAG_TRACK_NAME_MAX + 1];
+    char text_preview[ASS_DIAG_TEXT_PREVIEW_MAX + 1];
+} ASS_DiagRecord;
+
+/** Runtime counters for a renderer's diagnostic ring. */
+typedef struct ass_diag_stats {
+    size_t stored_bytes;
+    size_t stored_records;
+    size_t pending_records;
+    uint64_t dropped_records;
+    uint64_t rejected_records;
+    uint64_t rejected_reports;
+    uint64_t exported_records;
+    uint64_t exported_bytes;
+    uint64_t rate_limited_exports;
+} ASS_DiagStats;
+
+/**
+ * \brief Enable or replace subtitle synchronization diagnostics.
+ *
+ * max_bytes is capped at ASS_DIAG_MAX_BYTES.  Both the total ring size and the
+ * per-window report budget must be large enough to hold one record.  Calling
+ * this again replaces the previous ring and discards its pending records.
+ *
+ * \return 0 on success, -1 on invalid arguments or allocation failure
+ */
+int ass_diag_enable(ASS_Renderer *priv, const ASS_DiagConfig *config);
+
+/**
+ * \brief Disable diagnostics and discard all pending records (including the
+ * key material).  Passing a renderer without diagnostics is a no-op.
+ */
+void ass_diag_disable(ASS_Renderer *priv);
+
+/**
+ * \brief Capture one synchronization anomaly.
+ *
+ * If event_index is non-negative it selects that event directly.  Otherwise
+ * the most recently started active event is selected; if no event is active,
+ * the nearest event is selected.  No event is selected for an empty track.
+ * For embedded subtitle streams, set ASS_Track.name to a stable identifier
+ * (for example the stream index) to make the captured track unambiguous.
+ *
+ * A non-negative event_index which is out of range is rejected.
+ *
+ * sync_offset_ms is the measured playback offset in milliseconds.  Positive
+ * values mean the subtitle is late.  Pass ASS_DIAG_OFFSET_UNKNOWN to store
+ * frame_time_ms - event_start_ms instead.
+ *
+ * \return 0 on success, -1 if diagnostics are disabled or arguments are invalid
+ */
+int ass_diag_report(ASS_Renderer *priv, ASS_Track *track,
+                    ASS_DiagReason reason, long long frame_time_ms,
+                    long long sync_offset_ms, int event_index);
+
+/**
+ * \brief Export unexported records in capture order.
+ *
+ * The amount written is limited by out_capacity, max_bytes and the configured
+ * per-window reporting budget.  Bytes are tracked by wall_time_ms.  If the
+ * budget is exhausted, zero is returned; call again in a later window.  Each
+ * exported record is verified before it is copied.  Records failing
+ * verification are skipped and counted in rejected_records.
+ *
+ * \param max_bytes caller's desired maximum for this call; SIZE_MAX is allowed
+ * \return number of bytes written to out (a multiple of ASS_DIAG_RECORD_SIZE)
+ */
+size_t ass_diag_export(ASS_Renderer *priv, long long wall_time_ms,
+                       size_t max_bytes, unsigned char *out,
+                       size_t out_capacity);
+
+/**
+ * \brief Verify a serialized diagnostic record's HMAC and basic structure.
+ * \return 1 if the record is intact and structurally valid, otherwise 0
+ */
+int ass_diag_verify(const unsigned char *record, size_t size,
+                    const unsigned char *key, size_t key_len);
+
+/**
+ * \brief Decode a serialized diagnostic record.
+ *
+ * This checks structure only.  Call ass_diag_verify() before trusting the
+ * decoded contents.
+ *
+ * \return 1 on success, otherwise 0
+ */
+int ass_diag_parse(const unsigned char *record, size_t size,
+                   ASS_DiagRecord *record_out);
+
+/**
+ * \brief Read diagnostic ring counters.
+ * \return 0 on success, -1 if diagnostics are disabled
+ */
+int ass_diag_get_stats(ASS_Renderer *priv, ASS_DiagStats *stats);
+
 
 /*
  * The following functions operate on track objects and do not need

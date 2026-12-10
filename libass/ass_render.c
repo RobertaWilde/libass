@@ -177,6 +177,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     if (!render_priv)
         return;
 
+    ass_diag_renderer_done(render_priv);
     ass_frame_unref(render_priv->images_root);
     ass_frame_unref(render_priv->prev_images_root);
 
@@ -201,6 +202,20 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     free(render_priv->user_override_style.FontName);
 
     free(render_priv);
+}
+
+ASS_DiagLog *ass_renderer_diag_get(ASS_Renderer *priv)
+{
+    return priv ? priv->diag : NULL;
+}
+
+ASS_DiagLog *ass_renderer_diag_swap(ASS_Renderer *priv, ASS_DiagLog *log)
+{
+    if (!priv)
+        return NULL;
+    ASS_DiagLog *old = priv->diag;
+    priv->diag = log;
+    return old;
 }
 
 /**

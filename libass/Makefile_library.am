@@ -11,6 +11,7 @@ libass_libass_internal_la_SOURCES = \
     libass/ass_string.h libass/ass_string.c \
     libass/ass_compat.h libass/ass_strtod.c \
     libass/ass_filesystem.h libass/ass_filesystem.c \
+    libass/ass_diag.h libass/ass_diag.c \
     libass/ass_types.h libass/ass.h libass/ass_priv.h libass/ass.c \
     libass/ass_library.h libass/ass_library.c \
     libass/ass_cache_template.h libass/ass_cache.h libass/ass_cache.c \

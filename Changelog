@@ -1,4 +1,8 @@
 libass (0.17.5)
+ * Add bounded, authenticated subtitle synchronization diagnostics
+   * ass_diag_* APIs capture the track, event and offset at an anomaly
+   * fixed-size records use a capped in-memory ring and HMAC-SHA256
+   * per-window byte budgets limit reporting bandwidth
  * Fix limited OOB read and write in wrap_lines_measure (GHSA-pjjp-65r7-ppgm; CVE-2026-61627)
  * Fix OOB bit clears for negative Matroska ReadOrder fields (GHSA-5gf7-wjfm-vmvm; CVE-2026-61626)
  * Fix \fay with glyph clusters
