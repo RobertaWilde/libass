@@ -89,6 +89,26 @@ AC_SEARCH_LIBS([lrint], [m], [
 ], [
     AC_MSG_ERROR([Unable to locate math functions!])
 ])
+
+# Optional threading backend for the renderer lock (ass_mutex.c).
+# Failure is non-fatal: the lock degrades to inert single-threaded stubs.
+AS_CASE([$host],
+    [*mingw*|*cygwin*|*windows*], [
+        # Win32 critical sections are used directly.
+    ],
+    [
+        save_LIBS="$LIBS"
+        PTHREAD_LIBS=""
+        AC_SEARCH_LIBS([pthread_mutex_init], [pthread], [
+            PTHREAD_LIBS="$LIBS"
+            AC_CHECK_HEADERS([pthread.h], [
+                AC_DEFINE([HAVE_PTHREAD], [1],
+                          [Define if pthread mutex support is available.])
+            ])
+        ])
+        LIBS="$save_LIBS $PTHREAD_LIBS"
+    ]
+)
 pkg_libs="$LIBS"
 
 ## Check for libraries via pkg-config and add to pkg_requires as needed

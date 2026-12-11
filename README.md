@@ -2,6 +2,27 @@ libass [![Coverity scan build status](https://scan.coverity.com/projects/3531/ba
 ======
 libass is a portable subtitle renderer for the ASS/SSA (Advanced Substation Alpha/Substation Alpha) subtitle format. It is mostly compatible with VSFilter.
 
+Rendering guarantees
+====================
+
+- A single `ASS_Renderer` serializes its public entry points with an internal
+  lock, so concurrent `ass_render_frame()` calls and configuration changes from
+  different threads cannot corrupt renderer state. Returned image lists use
+  atomic reference counts and may be released from any thread.
+  (Different `ASS_Renderer` instances were already independent.)
+- `ass_set_shrink_to_fit(renderer, 1)` uniformly scales down an event whose
+  wrapped text still overflows the frame, keeping multilingual subtitles fully
+  visible at any frame size or `ass_set_font_scale()` value. The common case
+  where text already fits adds no extra rendering work, and the adjustment is
+  bounded so it can never degenerate into extreme scaling.
+- Missing glyphs keep resolving through the existing font fallback chain
+  (requested family, default family, provider fallback, default font); reaching
+  the fallback-face limit now emits an explicit warning instead of failing
+  silently.
+- All event timing is stored in integer milliseconds and recomputed from the
+  absolute timestamp of each frame, so multi-hour playback accumulates no
+  floating-point drift.
+
 Get it
 ======
 See [GitHub releases](https://github.com/libass/libass/releases) for the latest release 0.17.5 (released 2026-06-24).

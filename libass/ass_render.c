@@ -124,6 +124,7 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
         FT_Done_FreeType(ft);
         goto fail;
     }
+    ass_mutex_init(&priv->lock);
 
     priv->library = library;
     priv->ftlibrary = ft;
@@ -194,6 +195,8 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     if (render_priv->ftlibrary)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
+
+    ass_mutex_destroy(&render_priv->lock);
 
     free(render_priv->settings.default_font);
     free(render_priv->settings.default_family);
@@ -1066,6 +1069,14 @@ static void init_font_scale(RenderContext *state)
         state->blur_scale_x *= settings_priv->font_size_coeff;
         state->blur_scale_y *= settings_priv->font_size_coeff;
     }
+
+    // Per-event shrink-to-fit; 1.0 unless ass_set_shrink_to_fit() is on.
+    state->screen_scale_x *= state->fit_scale;
+    state->screen_scale_y *= state->fit_scale;
+    state->border_scale_x *= state->fit_scale;
+    state->border_scale_y *= state->fit_scale;
+    state->blur_scale_x *= state->fit_scale;
+    state->blur_scale_y *= state->fit_scale;
 }
 
 /**
@@ -1761,6 +1772,17 @@ wrap_lines_naive(RenderContext *state, double max_text_width, char *unibrks)
             if (break_at >= 0)
                 ass_msg(render_priv->library, MSGL_DBG2, "line break at %d",
                         break_at);
+            else if (i > 0 && cur->symbol != '\n' &&
+                     cur - text_info->glyphs > (s1 - text_info->glyphs)) {
+                // No breakable opportunity exists before the overflow point
+                // (common for long URLs, unspaced CJK runs or missing-glyph
+                // fallback chains): break immediately before this glyph so
+                // the line can never extend past the content width and get
+                // clipped at the screen edge.
+                break_at = i - 1;
+                ass_msg(render_priv->library, MSGL_DBG2,
+                        "emergency line break at %d", break_at);
+            }
         }
         if (ALLOWBREAK(cur->symbol, i)) {
             last_breakable = i;
@@ -2795,9 +2817,12 @@ static void add_background(RenderContext *state, EventImages *event_images)
  * \param event_images struct containing resulting images, will also be initialized
  * Process event, appending resulting ASS_Image's to images_root.
  */
+#define ASS_FIT_MAX_ATTEMPTS 2
+#define ASS_FIT_MIN_SCALE 0.1
+
 static bool
-ass_render_event(RenderContext *state, ASS_Event *event,
-                 EventImages *event_images)
+render_event_once(RenderContext *state, ASS_Event *event,
+                  EventImages *event_images, int attempt)
 {
     ASS_Renderer *render_priv = state->renderer;
     if (event->Style >= render_priv->track->n_styles) {
@@ -2855,6 +2880,46 @@ ass_render_event(RenderContext *state, ASS_Event *event,
 
     // wrap lines
     wrap_lines_smart(state, max_text_width);
+
+    /*
+     * Shrink-to-fit: after wrapping, measure whether the event still
+     * overflows the content area.  If so, derive a uniform scale that makes
+     * it fit, remember it for the next attempt and bail out before any
+     * expensive bitmap work.  The second attempt renders at the corrected
+     * scale through the normal path, so the common (fitting) case pays no
+     * extra cost beyond a few arithmetic comparisons.
+     */
+    if (render_priv->settings.shrink_to_fit &&
+            !(state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL)) &&
+            attempt + 1 < ASS_FIT_MAX_ATTEMPTS) {
+        ASS_DRect probe_bbox;
+        compute_string_bbox(text_info, &probe_bbox);
+
+        double content_w = render_priv->frame_content_width;
+        double content_h = render_priv->frame_content_height;
+        double text_w = (probe_bbox.x_max - probe_bbox.x_min) *
+                        render_priv->par_scale_x +
+                        2 * text_info->border_x;
+        double text_h = text_info->height + text_info->border_top +
+                        text_info->border_bottom;
+
+        double factor = 1.0;
+        if (content_w > 0 && text_w > content_w)
+            factor = FFMIN(factor, content_w / text_w);
+        if (content_h > 0 && text_h > content_h)
+            factor = FFMIN(factor, content_h / text_h);
+
+        if (factor < 1.0) {
+            factor = FFMAX(factor,
+                           ASS_FIT_MIN_SCALE / state->fit_scale);
+            double new_scale = state->fit_scale * factor;
+            ass_shaper_cleanup(state->shaper, text_info);
+            free_render_context(state);
+            state->fit_scale = new_scale;
+            state->fit_retry_requested = true;
+            return false; // signal: retry with the reduced scale
+        }
+    }
 
     // depends on glyph x coordinates being monotonous within runs, so it should be done before reorder
     ass_process_karaoke_effects(state);
@@ -3013,6 +3078,25 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     free_render_context(state);
 
     return true;
+}
+
+static bool
+ass_render_event(RenderContext *state, ASS_Event *event,
+                 EventImages *event_images)
+{
+    state->fit_scale = 1.0;
+    for (int attempt = 0; attempt < ASS_FIT_MAX_ATTEMPTS; attempt++) {
+        state->fit_retry_requested = false;
+        if (render_event_once(state, event, event_images, attempt))
+            return true;
+        // Only a shrink-to-fit request warrants another attempt; every
+        // other false return is a genuine rendering failure.
+        if (!state->fit_retry_requested)
+            return false;
+    }
+    // Defensive fallback if the retry budget was exhausted.
+    return render_event_once(state, event, event_images,
+                             ASS_FIT_MAX_ATTEMPTS);
 }
 
 /**
@@ -3370,10 +3454,13 @@ static ASS_Image *ass_free_image(ASS_Image *img) {
 ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                             long long now, int *detect_change)
 {
+    ass_mutex_lock(&priv->lock);
+
     // init frame
     if (!ass_start_frame(priv, track, now)) {
         if (detect_change)
             *detect_change = 2;
+        ass_mutex_unlock(&priv->lock);
         return NULL;
     }
 
@@ -3439,6 +3526,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     if (track->parser_priv->prune_delay >= 0)
         ass_prune_events(track, now - track->parser_priv->prune_delay);
 
+    ass_mutex_unlock(&priv->lock);
     return priv->images_root;
 }
 
@@ -3450,7 +3538,7 @@ void ass_frame_ref(ASS_Image *img)
 {
     if (!img)
         return;
-    ((ASS_ImagePriv *) img)->ref_count++;
+    ass_atomic_inc(&((ASS_ImagePriv *) img)->ref_count);
 }
 
 /**
@@ -3459,7 +3547,7 @@ void ass_frame_ref(ASS_Image *img)
  */
 void ass_frame_unref(ASS_Image *img)
 {
-    if (!img || --((ASS_ImagePriv *) img)->ref_count)
+    if (!img || ass_atomic_dec(&((ASS_ImagePriv *) img)->ref_count))
         return;
     do {
         img = ass_free_image(img);

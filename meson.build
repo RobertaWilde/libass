@@ -87,6 +87,21 @@ endif
 
 deps += cc.find_library('m', required: false)
 
+# Threading backend for the renderer lock (ass_mutex.c).
+# On glibc-based systems pthread_* are part of libc, but musl and some
+# other libcs still require linking against libpthread explicitly.
+if not host_system.contains('windows')
+    pthread_dep = dependency('threads', required: false)
+    if pthread_dep.found() and cc.has_header_symbol(
+        'pthread.h', 'pthread_mutex_init',
+        dependencies: pthread_dep,
+        prefix: '#include <pthread.h>',
+    )
+        deps += pthread_dep
+        conf.set('HAVE_PTHREAD', 1)
+    endif
+endif
+
 iconv_dep = dependency('iconv', required: false)
 if iconv_dep.found()
     deps += iconv_dep

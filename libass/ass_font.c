@@ -505,8 +505,13 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
     FT_Face face;
     int ret = -1;
 
-    if (font->n_faces == ASS_FONT_MAX_FACES)
+    if (font->n_faces == ASS_FONT_MAX_FACES) {
+        ass_msg(font->library, MSGL_WARN,
+                "fontselect: fallback face limit (%d) reached while "
+                "looking up glyph 0x%X; keeping current fallback chain",
+                ASS_FONT_MAX_FACES, ch);
         return -1;
+    }
 
     path = ass_font_select(fontsel, font, &index,
             &postscript_name, &uid, &stream, ch);

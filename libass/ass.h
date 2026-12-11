@@ -517,6 +517,17 @@ void ass_set_hinting(ASS_Renderer *priv, ASS_Hinting ht);
 void ass_set_line_spacing(ASS_Renderer *priv, double line_spacing);
 
 /**
+ * \brief Scale down events that do not fit the frame after wrapping.
+ * This protects against clipped text when the frame size, font scale or
+ * the active language's glyph metrics differ from what the script author
+ * assumed.  Only shrinking is performed, so normal layouts are unchanged;
+ * the feature also bounds the factor to avoid pathological scaling.
+ * \param priv renderer handle
+ * \param enable non-zero to enable shrink-to-fit, 0 for VSFilter behavior
+ */
+void ass_set_shrink_to_fit(ASS_Renderer *priv, int enable);
+
+/**
  * \brief Set vertical line position.
  * \param priv renderer handle
  * \param line_position vertical line position of subtitles in percent

@@ -39,6 +39,7 @@
 #include "ass_drawing.h"
 #include "ass_bitmap.h"
 #include "ass_rasterizer.h"
+#include "ass_mutex.h"
 
 #define GLYPH_CACHE_MAX 10000
 #define MEGABYTE (1024 * 1024)
@@ -53,7 +54,7 @@ typedef struct {
     ASS_Image result;
     CompositeHashValue *source;
     unsigned char *buffer;
-    size_t ref_count;
+    volatile size_t ref_count;    // atomic; see ass_mutex.h
 } ASS_ImagePriv;
 
 typedef struct {
@@ -74,6 +75,7 @@ typedef struct {
     ASS_Hinting hinting;
     ASS_ShapingLevel shaper;
     int selective_style_overrides; // ASS_OVERRIDE_* flags
+    int shrink_to_fit;           // scale down oversized events to the frame
 
     char *default_font;
     char *default_family;
@@ -292,6 +294,8 @@ struct render_context {
     double border_scale_y;
     double blur_scale_x;
     double blur_scale_y;
+    double fit_scale;            // per-event shrink-to-fit factor (1.0 = none)
+    bool fit_retry_requested;    // internal: worker asks wrapper to re-render
 };
 
 typedef struct render_context RenderContext;
@@ -313,6 +317,7 @@ struct ass_renderer {
     FT_Library ftlibrary;
     ASS_FontSelector *fontselect;
     size_t num_emfonts;
+    ASS_Mutex lock;               // serializes all public entry points
     ASS_Settings settings;
     int render_id;
 

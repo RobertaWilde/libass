@@ -17,6 +17,19 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+/*
+ * Thread-safety contract.
+ *
+ * Every public function that takes an ASS_Renderer acquires that
+ * renderer's internal lock for the duration of the call.  Consequently a
+ * single renderer may be driven from multiple threads (for example one
+ * thread calling ass_render_frame() while another changes the frame size
+ * or font scale) without external synchronization, and image lists handed
+ * out by ass_render_frame() are protected by atomic reference counts.
+ * The shared ASS_Library and its ASS_Track objects must still not be
+ * mutated concurrently with rendering, matching the pre-existing contract.
+ */
+
 #include "config.h"
 #include "ass_compat.h"
 
@@ -55,6 +68,7 @@ static void ass_reconfigure(ASS_Renderer *priv)
 
 void ass_set_frame_size(ASS_Renderer *priv, int w, int h)
 {
+    ass_mutex_lock(&priv->lock);
     if (w <= 0 || h <= 0 || w > FFMIN(INT_MAX, SIZE_MAX) / h)
         w = h = 0;
     if (priv->settings.frame_width != w || priv->settings.frame_height != h) {
@@ -62,10 +76,12 @@ void ass_set_frame_size(ASS_Renderer *priv, int w, int h)
         priv->settings.frame_height = h;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_storage_size(ASS_Renderer *priv, int w, int h)
 {
+    ass_mutex_lock(&priv->lock);
     if (w <= 0 || h <= 0 || w > FFMIN(INT_MAX, SIZE_MAX) / h)
         w = h = 0;
     if (priv->settings.storage_width != w ||
@@ -74,19 +90,23 @@ void ass_set_storage_size(ASS_Renderer *priv, int w, int h)
         priv->settings.storage_height = h;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_shaper(ASS_Renderer *priv, ASS_ShapingLevel level)
 {
+    ass_mutex_lock(&priv->lock);
     // select the complex shaper for illegal values
     if (level == ASS_SHAPING_SIMPLE || level == ASS_SHAPING_COMPLEX)
         priv->settings.shaper = level;
     else
         priv->settings.shaper = ASS_SHAPING_COMPLEX;
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_margins(ASS_Renderer *priv, int t, int b, int l, int r)
 {
+    ass_mutex_lock(&priv->lock);
     if (priv->settings.left_margin != l || priv->settings.right_margin != r ||
         priv->settings.top_margin != t || priv->settings.bottom_margin != b) {
         priv->settings.left_margin = l;
@@ -95,60 +115,83 @@ void ass_set_margins(ASS_Renderer *priv, int t, int b, int l, int r)
         priv->settings.bottom_margin = b;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_use_margins(ASS_Renderer *priv, int use)
 {
+    ass_mutex_lock(&priv->lock);
     priv->settings.use_margins = use;
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_aspect_ratio(ASS_Renderer *priv, double dar, double sar)
 {
+    // ass_set_pixel_aspect() takes the renderer lock itself.
     ass_set_pixel_aspect(priv, dar / sar);
 }
 
 void ass_set_pixel_aspect(ASS_Renderer *priv, double par)
 {
+    ass_mutex_lock(&priv->lock);
     if (par < 0) par = 0;
     if (priv->settings.par != par) {
         priv->settings.par = par;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_font_scale(ASS_Renderer *priv, double font_scale)
 {
+    ass_mutex_lock(&priv->lock);
     if (priv->settings.font_size_coeff != font_scale) {
         priv->settings.font_size_coeff = font_scale;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_hinting(ASS_Renderer *priv, ASS_Hinting ht)
 {
+    ass_mutex_lock(&priv->lock);
     if (priv->settings.hinting != ht) {
         priv->settings.hinting = ht;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_line_spacing(ASS_Renderer *priv, double line_spacing)
 {
+    ass_mutex_lock(&priv->lock);
     priv->settings.line_spacing = line_spacing;
+    ass_mutex_unlock(&priv->lock);
+}
+
+/* Documented in ass.h. */
+void ass_set_shrink_to_fit(ASS_Renderer *priv, int enable)
+{
+    ass_mutex_lock(&priv->lock);
+    priv->settings.shrink_to_fit = !!enable;
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_line_position(ASS_Renderer *priv, double line_position)
 {
+    ass_mutex_lock(&priv->lock);
     if (priv->settings.line_position != line_position) {
         priv->settings.line_position = line_position;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_fonts(ASS_Renderer *priv, const char *default_font,
                    const char *default_family, int dfp,
                    const char *config, int update)
 {
+    ass_mutex_lock(&priv->lock);
     free(priv->settings.default_font);
     free(priv->settings.default_family);
     priv->settings.default_font = default_font ? strdup(default_font) : 0;
@@ -164,34 +207,42 @@ void ass_set_fonts(ASS_Renderer *priv, const char *default_font,
         ass_fontselect_free(priv->fontselect);
     priv->fontselect = ass_fontselect_init(priv->library, priv->ftlibrary,
             &priv->num_emfonts, default_family, default_font, config, dfp);
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_selective_style_override_enabled(ASS_Renderer *priv, int bits)
 {
+    ass_mutex_lock(&priv->lock);
     if (priv->settings.selective_style_overrides != bits) {
         priv->settings.selective_style_overrides = bits;
         ass_reconfigure(priv);
     }
+    ass_mutex_unlock(&priv->lock);
 }
 
 void ass_set_selective_style_override(ASS_Renderer *priv, ASS_Style *style)
 {
+    ass_mutex_lock(&priv->lock);
     ASS_Style *user_style = &priv->user_override_style;
     free(user_style->FontName);
     *user_style = *style;
     user_style->FontName = strdup(user_style->FontName);
     ass_reconfigure(priv);
+    ass_mutex_unlock(&priv->lock);
 }
 
 int ass_fonts_update(ASS_Renderer *render_priv)
 {
+    ass_mutex_lock(&render_priv->lock);
     // This is just a stub now!
+    ass_mutex_unlock(&render_priv->lock);
     return 1;
 }
 
 void ass_set_cache_limits(ASS_Renderer *render_priv, int glyph_max,
                           int bitmap_max)
 {
+    ass_mutex_lock(&render_priv->lock);
     render_priv->cache.glyph_max = glyph_max ? glyph_max : GLYPH_CACHE_MAX;
 
     size_t bitmap_cache, composite_cache;
@@ -205,11 +256,16 @@ void ass_set_cache_limits(ASS_Renderer *render_priv, int glyph_max,
     }
     render_priv->cache.bitmap_max_size = bitmap_cache;
     render_priv->cache.composite_max_size = composite_cache;
+    ass_mutex_unlock(&render_priv->lock);
 }
 
 ASS_FontProvider *
 ass_create_font_provider(ASS_Renderer *priv, ASS_FontProviderFuncs *funcs,
                          void *data)
 {
-    return ass_font_provider_new(priv->fontselect, funcs, data);
+    ass_mutex_lock(&priv->lock);
+    ASS_FontProvider *provider =
+        ass_font_provider_new(priv->fontselect, funcs, data);
+    ass_mutex_unlock(&priv->lock);
+    return provider;
 }
